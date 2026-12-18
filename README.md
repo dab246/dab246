@@ -143,7 +143,7 @@ flowchart LR
 | 📅 [**flutter-date-range-picker**](https://github.com/linagora/flutter-date-range-picker) | Cross-platform custom date range picker | ⭐&nbsp;11 | **#1 contributor** · 16 commits · [6 merged PRs](https://github.com/linagora/flutter-date-range-picker/pulls?q=is%3Apr+is%3Amerged+author%3Adab246) |
 | ✍️ [**rich-text-composer**](https://github.com/linagora/rich-text-composer) | Unified rich text composer powering the mail composer | ⭐&nbsp;6 | **#2 contributor** · 21 commits · [10 merged PRs](https://github.com/linagora/rich-text-composer/pulls?q=is%3Apr+is%3Amerged+author%3Adab246) |
 | 🖋️ [**html-editor-enhanced**](https://github.com/linagora/html-editor-enhanced) | WYSIWYG HTML editor for Flutter (Summernote + InAppWebView) | ⭐&nbsp;5 | [46 merged PRs](https://github.com/linagora/html-editor-enhanced/pulls?q=is%3Apr+is%3Amerged+author%3Adab246) |
-| 🎨 [**linagora-design-flutter**](https://github.com/linagora/linagora-design-flutter) | Enterprise UI design language & Flutter component library | ⭐&nbsp;3 | **#1 contributor** · 85 commits · [33 merged PRs](https://github.com/linagora/linagora-design-flutter/pulls?q=is%3Apr+is%3Amerged+author%3Adab246) |
+| 🎨 [**linagora-design-flutter**](https://github.com/linagora/linagora-design-flutter) | Enterprise UI design language & Flutter component library | ⭐&nbsp;3 | **#1 contributor** · 86 commits · [34 merged PRs](https://github.com/linagora/linagora-design-flutter/pulls?q=is%3Apr+is%3Amerged+author%3Adab246) |
 | 📝 [**enough_html_editor**](https://github.com/linagora/enough_html_editor) | API-based HTML editor for Flutter | ⭐&nbsp;2 | [21 merged PRs](https://github.com/linagora/enough_html_editor/pulls?q=is%3Apr+is%3Amerged+author%3Adab246) |
 <!-- ORG_PROJECTS:END -->
 
