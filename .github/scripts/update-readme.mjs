@@ -1,10 +1,13 @@
-// Regenerates the project sections of README.md from live GitHub and pub.dev data.
+// Regenerates the project sections of README.md and their SVG cards from live GitHub and pub.dev data.
 // Each section lives between <!-- NAME:START --> and <!-- NAME:END --> markers.
 // Usage: GITHUB_TOKEN=... node .github/scripts/update-readme.mjs
 
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { accent, card, escapeXml, siteCard } from './cards.mjs';
+import { detectStack } from './stack.mjs';
 
 const README = 'README.md';
+const CARDS = 'assets/cards';
 const CONFIG = '.github/readme-config.json';
 const API = 'https://api.github.com';
 const SEARCH_DELAY_MS = 2100; // search API allows 30 requests/minute
@@ -51,11 +54,15 @@ async function gh(path, { allow404 = false } = {}) {
 
 let lastSearch = 0;
 async function search(q, page = 1, perPage = 100) {
-  const wait = lastSearch + SEARCH_DELAY_MS - Date.now();
-  if (wait > 0) await sleep(wait);
-  lastSearch = Date.now();
   const params = new URLSearchParams({ q, per_page: String(perPage), page: String(page) });
-  return gh(`/search/issues?${params}`);
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const wait = lastSearch + SEARCH_DELAY_MS - Date.now();
+    if (wait > 0) await sleep(wait);
+    lastSearch = Date.now();
+    const res = await gh(`/search/issues?${params}`);
+    if (!res.incomplete_results) return res;
+  }
+  throw new Error(`GitHub search kept timing out on: ${q}`); // better a failed run than missing projects
 }
 
 async function pub(path) {
@@ -69,13 +76,11 @@ async function pub(path) {
 
 const repoName = (url) => url.replace(`${API}/repos/`, '');
 
-// Adds one page of search hits to `prs` (repo -> Map(url -> pr)) and counts hits per repo in `seen`.
+// Adds one page of search hits to `prs` (repo -> Set of PR urls) and counts hits per repo in `seen`.
 function addSearchHits(items, prs, seen) {
   for (const it of items) {
     const repo = repoName(it.repository_url);
-    const repoPrs = prs.get(repo) ?? new Map();
-    repoPrs.set(it.html_url, { title: it.title, url: it.html_url, mergedAt: it.closed_at });
-    prs.set(repo, repoPrs);
+    prs.set(repo, (prs.get(repo) ?? new Set()).add(it.html_url));
     seen.set(repo, (seen.get(repo) ?? 0) + 1);
   }
 }
@@ -96,35 +101,22 @@ async function searchAllPages(q, prs) {
 // Collects every merged PR outside the user's own account. A single search stops at
 // 1000 results, so the largest repos found are excluded and the search is repeated.
 async function mergedPrsByRepo() {
-  const base = `author:${user} type:pr is:merged -user:${user}`;
+  const base = `author:${user} type:pr is:merged is:public -user:${user}`;
   const prs = new Map();
   const excluded = [];
-  let total = null;
   for (let round = 0; round < 10; round++) {
     const q = [base, ...excluded.map((r) => `-repo:${r}`)].join(' ');
     const result = await searchAllPages(q, prs);
-    total ??= result.total;
     if (result.total <= SEARCH_CAP) break;
     const biggest = [...result.seen].sort((a, b) => b[1] - a[1]).slice(0, 3);
     excluded.push(...biggest.map(([repo]) => repo));
   }
-  return { total, prs };
+  return prs;
 }
 
 async function mergedPrCount(repo) {
-  const res = await search(`repo:${repo} author:${user} type:pr is:merged`, 1, 1);
+  const res = await search(`repo:${repo} author:${user} type:pr is:merged is:public`, 1, 1);
   return res.total_count;
-}
-
-// Returns the user's commit count and contributor rank (1-based) in a repo.
-async function contributorStats(repo) {
-  for (let page = 1; page <= 5; page++) {
-    const list = (await gh(`/repos/${repo}/contributors?per_page=100&page=${page}`, { allow404: true })) ?? [];
-    const i = list.findIndex((c) => sameName(c.login ?? '', user));
-    if (i >= 0) return { rank: (page - 1) * 100 + i + 1, commits: list[i].contributions };
-    if (list.length < 100) break;
-  }
-  return { rank: null, commits: 0 };
 }
 
 async function pubspecName(repo) {
@@ -147,9 +139,12 @@ async function pubPackage(repo) {
   };
 }
 
+// The token may see private repositories when the script runs locally: they must never be published.
+const isPublic = (info) => info.visibility === 'public' && info.private === false;
+
 // PRs to other people's personal forks are not upstream work; popular forks still count.
 function isListedContribution(info, isOrg) {
-  if (info.private) return false;
+  if (!isPublic(info)) return false;
   if (isOrg) return !info.archived;
   return !info.fork || info.stargazers_count >= cfg.upstream.minForkStars;
 }
@@ -165,29 +160,25 @@ async function contributedRepos(prs) {
   return out;
 }
 
-const byStarsThen = (key) => (a, b) => b.info.stargazers_count - a.info.stargazers_count || b[key] - a[key];
+const byStars = (a, b) => b.info.stargazers_count - a.info.stargazers_count;
+const byStarsThenSite = (a, b) => byStars(a, b) || Boolean(b.info.homepage) - Boolean(a.info.homepage);
+const byStarsThenPrs = (a, b) => byStars(a, b) || b.prs - a.prs;
 
 async function orgProjects(contributed) {
   const out = [];
   for (const c of contributed.filter((x) => x.isOrg)) {
     const prs = await mergedPrCount(c.repo);
-    if (prs < cfg.org_projects.minMergedPrs) continue;
-    // A fork's contributor list mixes in upstream history, so its rank says nothing about this work.
-    const stats = c.info.fork ? { rank: null, commits: 0 } : await contributorStats(c.repo);
-    out.push({ ...c, prs, ...stats });
+    if (prs >= cfg.org_projects.minMergedPrs) out.push({ ...c, prs });
   }
-  return out.sort(byStarsThen('commits'));
+  return out.sort(byStarsThenPrs).slice(0, cfg.org_projects.limit);
 }
 
 function upstreamProjects(contributed, prs) {
   return contributed
     .filter((c) => !c.isOrg)
-    .map((c) => {
-      const all = [...(prs.get(c.repo)?.values() ?? [])].sort((a, b) => b.mergedAt.localeCompare(a.mergedAt));
-      return { ...c, prs: all.length, recent: all.slice(0, cfg.upstream.prsPerRepo) };
-    })
+    .map((c) => ({ ...c, prs: prs.get(c.repo).size }))
     .filter((c) => c.prs >= cfg.upstream.minMergedPrs)
-    .sort(byStarsThen('prs'))
+    .sort(byStarsThenPrs)
     .slice(0, cfg.upstream.limit);
 }
 
@@ -201,7 +192,7 @@ async function ownRepos() {
 }
 
 function isListedPersonal(info, exclude) {
-  const hidden = [info.fork, info.archived, info.private, exclude.has(info.name.toLowerCase())];
+  const hidden = [info.fork, info.archived, !isPublic(info), exclude.has(info.name.toLowerCase())];
   if (hidden.some(Boolean)) return false;
   return Boolean(info.description || override(info.full_name).description);
 }
@@ -212,125 +203,76 @@ async function personalProjects() {
   const apps = [];
   for (const info of await ownRepos()) {
     if (!isListedPersonal(info, exclude)) continue;
-    const { commits } = await contributorStats(info.full_name);
     const pkg = info.language === 'Dart' ? await pubPackage(info.full_name) : null;
-    (pkg ? packages : apps).push({ info, commits, pkg });
+    (pkg ? packages : apps).push({ info, pkg });
   }
-  return { packages: packages.sort(byStarsThen('commits')), apps: apps.sort(byStarsThen('commits')) };
+  return { packages: packages.sort(byStars), apps: apps.sort(byStarsThenSite) };
 }
 
 // ---------- formatting ----------
 
 const compact = (n) => (n < 1000 ? String(n) : `${Math.floor(n / 100) / 10}k`);
-const plus = (n) => (n >= 1000 ? `${compact(n)}+` : String(n));
-const plural = (n, word) => `${plus(n)} ${word}${n === 1 ? '' : 's'}`;
-const escapeMd = (s) => s.replace(/[\\*_[\]<>|]/g, (c) => `\\${c}`);
-const truncate = (s, max) => (s.length > max ? `${s.slice(0, max - 1).trimEnd()}…` : s);
-const shieldsText = (s) => encodeURIComponent(s).replace(/-/g, '--');
-const stars = (info) => `⭐&nbsp;${compact(info.stargazers_count)}`;
-
-function badge({ label, message, color, logo }) {
-  const logoParams = logo ? `&logo=${logo}&logoColor=white` : '';
-  return `https://img.shields.io/badge/${shieldsText(label)}-${shieldsText(message)}-${color}?style=for-the-badge${logoParams}`;
-}
-
-// "fix(scope): [Improve] some  title" -> "Some title", cut without breaking a code span.
-function prTitle(raw) {
-  let t = raw.replace(/\s+/g, ' ').trim();
-  t = t.replace(/^[a-z]{2,10}(?:\([^)]{0,40}\))?!?: /i, '').replace(/^\[[^\]]{0,30}\] /, '');
-  t = truncate(t, 70);
-  if ((t.match(/`/g) ?? []).length % 2) t = t.replace(/`/g, '');
-  return t.charAt(0).toUpperCase() + t.slice(1);
-}
-
 const override = (repo) => cfg.overrides[repo] ?? {};
-const displayName = (repo) => override(repo).name ?? repo.split('/')[1];
 
-function title(repo) {
-  return `${override(repo).emoji ?? '🔹'} [**${displayName(repo)}**](https://github.com/${repo})`;
+// Rounded down hard (3947 -> "3k+", 164 -> "100+") so the cards do not change every day.
+function roughCount(n) {
+  if (n >= 1000) return `${Math.floor(n / 1000)}k+`;
+  return n >= 100 ? `${Math.floor(n / 100) * 100}+` : String(n);
 }
 
-function describe(info) {
-  const text = override(info.full_name).description ?? info.description ?? '';
-  return escapeMd(truncate(text.trim(), 110));
+function pubTags(pkg) {
+  return [`v${pkg.version}`, `${roughCount(pkg.downloads)} downloads/mo`];
 }
 
-function table(headers, rows) {
-  const align = headers.map((h) => (h === 'Stars' ? ':---:' : ':---'));
-  return [`| ${headers.join(' | ')} |`, `| ${align.join(' | ')} |`, ...rows.map((r) => `| ${r.join(' | ')} |`)].join('\n');
-}
-
-function rankLabel(rank) {
-  if (!rank || rank > 10) return null;
-  if (rank <= 3) return `**#${rank} contributor**`;
-  return `Top ${rank <= 5 ? 5 : 10} contributor`;
-}
-
-function contributionCell(p) {
-  const prsUrl = `https://github.com/${p.info.full_name}/pulls?q=is%3Apr+is%3Amerged+author%3A${user}`;
-  const parts = [rankLabel(p.rank), p.commits ? plural(p.commits, 'commit') : null];
-  parts.push(`[${plural(p.prs, 'merged PR')}](${prsUrl})`);
-  return parts.filter(Boolean).join(' · ');
-}
+// Two cards fit side by side on desktop, one on mobile.
+const imageLink = (href, file, alt) =>
+  `<a href="${escapeXml(href)}"><img src="${file}" width="400" alt="${escapeXml(alt)}" /></a>`;
 
 // ---------- sections ----------
 
-function orgSection(projects) {
-  const rows = projects.map((p) => [title(p.repo), describe(p.info), stars(p.info), contributionCell(p)]);
-  return table(['Project', 'Description', 'Stars', 'My contribution'], rows);
+const cardFile = (repo, suffix = '') => `${CARDS}/${repo.replace('/', '--')}${suffix}.svg`;
+
+// Writes the card of one project and returns the linked image that shows it.
+async function projectCard({ info, pkg }, i) {
+  const repo = info.full_name;
+  const { emoji = '🔹', name = info.name, description } = override(repo);
+  const about = (description ?? info.description ?? '').trim();
+  const tags = [`★ ${compact(info.stargazers_count)}`, ...(pkg ? pubTags(pkg) : [])];
+  const file = cardFile(repo);
+  await writeFile(file, card({ name, emoji, about, tags, color: accent(i) }));
+  const href = pkg ? `https://pub.dev/packages/${pkg.name}` : `https://github.com/${repo}`;
+  return imageLink(href, file, `${name}: ${about}`);
 }
 
-function upstreamSection(projects) {
-  const rows = projects.map((p) => {
-    const archived = p.info.archived ? ' <sub>archived</sub>' : '';
-    const links = p.recent.map((pr) => `[${escapeMd(prTitle(pr.title))}](${pr.url})`).join(' · ');
-    return [`${title(p.repo)}${archived}`, stars(p.info), links];
-  });
-  return table(['Project', 'Stars', 'Merged contributions'], rows);
+async function siteLink({ info }, i) {
+  const file = cardFile(info.full_name, '--site');
+  await writeFile(file, siteCard({ url: info.homepage, color: accent(i) }));
+  return imageLink(info.homepage, file, `Open the live ${info.name} site`);
 }
 
-function pubStats(pkg) {
-  const stats = [`[v${pkg.version}](https://pub.dev/packages/${pkg.name})`, `👍 ${compact(pkg.likes)}`];
-  if (pkg.downloads) stats.push(`⬇️ ${compact(pkg.downloads)}/mo`);
-  return stats.join(' · ');
+async function cardGrid(projects) {
+  return (await Promise.all(projects.map(projectCard))).join('\n');
 }
 
-function packagesSection(projects) {
-  const rows = projects.map((p) => [title(p.info.full_name), describe(p.info), stars(p.info), pubStats(p.pkg)]);
-  return table(['Package', 'Description', 'Stars', 'pub.dev'], rows);
-}
-
-function appsSection(projects) {
-  const rows = projects.map((p) => {
-    const live = p.info.homepage ? ` · [live](${p.info.homepage})` : '';
-    const stack = override(p.info.full_name).stack ?? p.info.language ?? '—';
-    return [`${title(p.info.full_name)}${live}`, describe(p.info), stars(p.info), stack];
-  });
-  return table(['Project', 'Description', 'Stars', 'Stack'], rows);
-}
-
-function highlightBadges(top, totalPrs) {
-  const name = displayName(cfg.highlightRepo);
-  const prsUrl = `https://github.com/search?q=author%3A${user}+is%3Apr+is%3Amerged+-user%3A${user}&type=pullrequests`;
-  const out = [];
-  if (top?.rank) {
-    const rankBadge = badge({ label: name, message: `#${top.rank} contributor`, color: '0F766E', logo: 'github' });
-    out.push(`<a href="https://github.com/${cfg.highlightRepo}/graphs/contributors"><img src="${rankBadge}" alt="${name} #${top.rank} contributor" /></a>`);
+// An app with a site starts a new row, so its site card always sits next to it.
+async function appsSection(projects) {
+  const cells = [];
+  let column = 0;
+  for (const [i, p] of projects.entries()) {
+    const hasSite = Boolean(p.info.homepage);
+    if (hasSite && column === 1) cells.push('<br />');
+    cells.push(await projectCard(p, i));
+    if (hasSite) cells.push(await siteLink(p, i));
+    column = hasSite ? 0 : 1 - column;
   }
-  if (top?.commits) {
-    const commitsBadge = badge({ label: `${name} commits`, message: plus(top.commits), color: '1F6FEB', logo: 'git' });
-    out.push(`<img src="${commitsBadge}" alt="Commits" />`);
-  }
-  const prsBadge = badge({ label: 'Merged PRs', message: plus(totalPrs), color: '8957E5', logo: 'githubactions' });
-  out.push(`<a href="${prsUrl}"><img src="${prsBadge}" alt="Merged PRs" /></a>`);
-  return out.join(' ');
+  return cells.join('\n');
 }
 
-function aboutLine(top) {
-  const link = `**[${displayName(cfg.highlightRepo)}](https://github.com/${cfg.highlightRepo})**`;
-  const rank = (top?.rank ?? Infinity) <= 3 ? `**#${top.rank} contributor** to ${link}` : `Core contributor to ${link}`;
-  const commits = top?.commits ? ` (${plus(top.commits)} commits)` : '';
-  return `${rank}${commits}, an open-source, multi-platform email client on the JMAP protocol.`;
+// Technologies found in the code, then the tools that leave no trace in a repository.
+function stackSection(detected) {
+  const icons = [...new Set([...detected, ...cfg.stack.tools])];
+  const src = `https://skillicons.dev/icons?i=${encodeURIComponent(icons.join(','))}&perline=9&theme=dark`;
+  return `<img src="${escapeXml(src)}" alt="${icons.join(', ')}" />`;
 }
 
 function replaceSection(md, name, body) {
@@ -339,40 +281,36 @@ function replaceSection(md, name, body) {
   const i = md.indexOf(start);
   const j = md.indexOf(end);
   if (i < 0 || j < i) throw new Error(`Missing ${start} / ${end} markers in ${README}`);
-  // Markers on one line (e.g. inside a list item) are filled inline to keep the list intact.
-  const sep = md.slice(i, j).includes('\n') ? '\n' : '';
-  return `${md.slice(0, i + start.length)}${sep}${body}${sep}${md.slice(j)}`;
+  return `${md.slice(0, i + start.length)}\n${body}\n${md.slice(j)}`;
 }
 
 // ---------- main ----------
 
 async function main() {
-  const { total: totalPrs, prs } = await mergedPrsByRepo();
+  const prs = await mergedPrsByRepo();
   const contributed = await contributedRepos(prs);
-  const orgAll = await orgProjects(contributed);
+  const orgRepos = await orgProjects(contributed);
   const upstream = upstreamProjects(contributed, prs);
   const { packages, apps } = await personalProjects();
-  const highlight = orgAll.find((p) => sameName(p.repo, cfg.highlightRepo));
+  // One-off upstream fixes say little about the stack, so only own and org projects count.
+  const stack = await detectStack(gh, [...orgRepos, ...packages, ...apps]);
 
+  await rm(CARDS, { recursive: true, force: true });
+  await mkdir(CARDS, { recursive: true });
   const sections = {
-    ABOUT: aboutLine(highlight),
-    HIGHLIGHTS: highlightBadges(highlight, totalPrs),
-    ORG_PROJECTS: orgSection(orgAll.slice(0, cfg.org_projects.limit)),
-    UPSTREAM: upstreamSection(upstream),
-    PACKAGES: packagesSection(packages.slice(0, cfg.personal.packagesLimit)),
-    APPS: appsSection(apps.slice(0, cfg.personal.appsLimit)),
+    ORG_PROJECTS: await cardGrid(orgRepos),
+    UPSTREAM: await cardGrid(upstream),
+    PACKAGES: await cardGrid(packages),
+    APPS: await appsSection(apps),
+    STACK: stackSection(stack),
   };
 
   const before = await readFile(README, 'utf8');
   const after = Object.entries(sections).reduce((md, [name, body]) => replaceSection(md, name, body), before);
-  if (after === before) {
-    console.log('README is up to date');
-    return;
-  }
   await writeFile(README, after);
   console.log(
-    `README updated: ${sections.ORG_PROJECTS.split('\n').length - 2} ${org} projects, ${upstream.length} upstream, ` +
-      `${packages.length} packages, ${apps.length} apps, ${totalPrs} merged PRs`,
+    `README updated: ${orgRepos.length} ${org} projects, ${upstream.length} upstream, ` +
+      `${packages.length} packages, ${apps.length} apps, stack: ${stack.join(' ')}`,
   );
 }
 
