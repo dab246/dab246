@@ -1,9 +1,9 @@
-// Regenerates the project sections of README.md and their SVG cards from live GitHub and pub.dev data.
+// Regenerates the generated sections of README.md and their SVG images from live GitHub and pub.dev data.
 // Each section lives between <!-- NAME:START --> and <!-- NAME:END --> markers.
 // Usage: GITHUB_TOKEN=... node .github/scripts/update-readme.mjs
 
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { accent, card, escapeXml, siteCard } from './cards.mjs';
+import { THEMES, banner, dock, escapeHtml, pill, preview, tile } from './glass.mjs';
 import { detectStack } from './stack.mjs';
 
 const README = 'README.md';
@@ -14,6 +14,7 @@ const SEARCH_DELAY_MS = 2100; // search API allows 30 requests/minute
 const SEARCH_CAP = 1000; // search API returns at most 1000 results per query
 const RETRY_STATUSES = new Set([202, 403, 429]); // 202: stats still computing; 403/429: rate limited
 const MAX_ATTEMPTS = 5;
+const ICONS_TIMEOUT_MS = 30000; // skillicons.dev normally answers within a few seconds
 
 const cfg = JSON.parse(await readFile(CONFIG, 'utf8'));
 const { user, org } = cfg;
@@ -128,15 +129,7 @@ async function pubspecName(repo) {
 
 async function pubPackage(repo) {
   const name = await pubspecName(repo);
-  const pkg = name ? await pub(`/packages/${name}`) : null;
-  if (!pkg) return null;
-  const score = (await pub(`/packages/${name}/score`)) ?? {};
-  return {
-    name,
-    version: pkg.latest?.version,
-    likes: score.likeCount ?? 0,
-    downloads: score.downloadCount30Days ?? 0,
-  };
+  return name && (await pub(`/packages/${name}`)) ? { name } : null;
 }
 
 // The token may see private repositories when the script runs locally: they must never be published.
@@ -214,65 +207,69 @@ async function personalProjects() {
 const compact = (n) => (n < 1000 ? String(n) : `${Math.floor(n / 100) / 10}k`);
 const override = (repo) => cfg.overrides[repo] ?? {};
 
-// Rounded down hard (3947 -> "3k+", 164 -> "100+") so the cards do not change every day.
-function roughCount(n) {
-  if (n >= 1000) return `${Math.floor(n / 1000)}k+`;
-  return n >= 100 ? `${Math.floor(n / 100) * 100}+` : String(n);
+// Writes one image in both themes and returns the markup that follows the visitor's GitHub theme.
+async function themedImage({ file, draw, width, alt }) {
+  for (const [theme, t] of Object.entries(THEMES)) await writeFile(`${CARDS}/${file}-${theme}.svg`, await draw(t, theme));
+  return `<picture><source media="(prefers-color-scheme: dark)" srcset="${CARDS}/${file}-dark.svg" /><img src="${CARDS}/${file}-light.svg"${width ? ` width="${width}"` : ''} alt="${escapeHtml(alt)}" /></picture>`;
 }
 
-function pubTags(pkg) {
-  return [`v${pkg.version}`, `${roughCount(pkg.downloads)} downloads/mo`];
-}
-
-// Two cards fit side by side on desktop, one on mobile.
-const imageLink = (href, file, alt) =>
-  `<a href="${escapeXml(href)}"><img src="${file}" width="400" alt="${escapeXml(alt)}" /></a>`;
+const link = (url, html) => `<a href="${escapeHtml(url)}">${html}</a>`;
+const centered = (items) => `<p align="center">\n${items.join('\n')}\n</p>`;
 
 // ---------- sections ----------
 
-const cardFile = (repo, suffix = '') => `${CARDS}/${repo.replace('/', '--')}${suffix}.svg`;
+const TILE_WIDTH = 380; // two tiles fit side by side on desktop, one on mobile
+const repoUrl = ({ info }) => `https://github.com/${info.full_name}`;
+const packageUrl = ({ pkg }) => `https://pub.dev/packages/${pkg.name}`;
+const fileName = ({ info }) => info.full_name.replace('/', '--');
 
-// Writes the card of one project and returns the linked image that shows it.
-async function projectCard({ info, pkg }, i) {
-  const repo = info.full_name;
-  const { emoji = '🔹', name = info.name, description } = override(repo);
-  const about = (description ?? info.description ?? '').trim();
-  const tags = [`★ ${compact(info.stargazers_count)}`, ...(pkg ? pubTags(pkg) : [])];
-  const file = cardFile(repo);
-  await writeFile(file, card({ name, emoji, about, tags, color: accent(i) }));
-  const href = pkg ? `https://pub.dev/packages/${pkg.name}` : `https://github.com/${repo}`;
-  return imageLink(href, file, `${name}: ${about}`);
+async function projectTile(p, index, { url = repoUrl(p), note = '' } = {}) {
+  const { name = p.info.name, description, icon } = override(p.info.full_name);
+  const about = (description ?? p.info.description ?? '').trim();
+  const draw = (t) => tile({ name, about, icon, note, index, t });
+  return link(url, await themedImage({ file: fileName(p), draw, width: TILE_WIDTH, alt: `${name}: ${about}` }));
 }
 
-async function siteLink({ info }, i) {
-  const file = cardFile(info.full_name, '--site');
-  await writeFile(file, siteCard({ url: info.homepage, color: accent(i) }));
-  return imageLink(info.homepage, file, `Open the live ${info.name} site`);
+const contributionTiles = (projects) =>
+  Promise.all(projects.map((p, i) => projectTile(p, i, { note: `★ ${compact(p.info.stargazers_count)}` })));
+const packageTiles = (projects) => Promise.all(projects.map((p, i) => projectTile(p, i, { url: packageUrl(p) })));
+
+async function sitePreview(p) {
+  const screenshot = await readFile(override(p.info.full_name).screenshot);
+  const draw = (t) => preview({ url: p.info.homepage, screenshot, t });
+  return link(p.info.homepage, await themedImage({ file: `${fileName(p)}--site`, draw, width: TILE_WIDTH, alt: `Open the live ${p.info.name} site` }));
 }
 
-async function cardGrid(projects) {
-  return (await Promise.all(projects.map(projectCard))).join('\n');
+async function appTiles(projects) {
+  const withSite = projects.filter((p) => p.info.homepage && override(p.info.full_name).screenshot);
+  return [...(await Promise.all(withSite.map(sitePreview))), ...(await Promise.all(projects.map((p, i) => projectTile(p, i))))];
 }
 
-// An app with a site starts a new row, so its site card always sits next to it.
-async function appsSection(projects) {
-  const cells = [];
-  let column = 0;
-  for (const [i, p] of projects.entries()) {
-    const hasSite = Boolean(p.info.homepage);
-    if (hasSite && column === 1) cells.push('<br />');
-    cells.push(await projectCard(p, i));
-    if (hasSite) cells.push(await siteLink(p, i));
-    column = hasSite ? 0 : 1 - column;
-  }
-  return cells.join('\n');
+async function headerSection() {
+  const { name, role, place } = cfg.profile;
+  const image = await themedImage({ file: 'banner', draw: (t) => banner({ name, role, place, t }), width: '100%', alt: `${name}, ${role}, ${place}` });
+  return `<p>${image}</p>`;
+}
+
+async function linksSection() {
+  const pills = cfg.profile.links.map(async ({ label, icon, url }) =>
+    link(url, await themedImage({ file: `link-${icon}`, draw: (t) => pill({ label, icon, t }), alt: label })));
+  return `<p>\n${(await Promise.all(pills)).join('\n')}\n</p>`;
+}
+
+async function iconSheet(icons, theme) {
+  const url = `https://skillicons.dev/icons?i=${encodeURIComponent(icons.join(','))}&perline=12&theme=${theme}`;
+  const res = await fetch(url, { signal: AbortSignal.timeout(ICONS_TIMEOUT_MS) });
+  if (!res.ok) throw new Error(`skillicons.dev ${res.status}`);
+  return res.text();
 }
 
 // Technologies found in the code, then the tools that leave no trace in a repository.
-function stackSection(detected) {
+async function stackSection(detected) {
   const icons = [...new Set([...detected, ...cfg.stack.tools])];
-  const src = `https://skillicons.dev/icons?i=${encodeURIComponent(icons.join(','))}&perline=9&theme=dark`;
-  return `<img src="${escapeXml(src)}" alt="${icons.join(', ')}" />`;
+  const label = icons.join(', ');
+  const draw = async (t, theme) => dock({ icons: await iconSheet(icons, theme), label, t });
+  return `<p>${await themedImage({ file: 'stack', draw, width: '100%', alt: label })}</p>`;
 }
 
 function replaceSection(md, name, body) {
@@ -281,7 +278,7 @@ function replaceSection(md, name, body) {
   const i = md.indexOf(start);
   const j = md.indexOf(end);
   if (i < 0 || j < i) throw new Error(`Missing ${start} / ${end} markers in ${README}`);
-  return `${md.slice(0, i + start.length)}\n${body}\n${md.slice(j)}`;
+  return `${md.slice(0, i + start.length)}\n\n${body}\n\n${md.slice(j)}`;
 }
 
 // ---------- main ----------
@@ -298,11 +295,13 @@ async function main() {
   await rm(CARDS, { recursive: true, force: true });
   await mkdir(CARDS, { recursive: true });
   const sections = {
-    ORG_PROJECTS: await cardGrid(orgRepos),
-    UPSTREAM: await cardGrid(upstream),
-    PACKAGES: await cardGrid(packages),
-    APPS: await appsSection(apps),
-    STACK: stackSection(stack),
+    HEADER: await headerSection(),
+    LINKS: await linksSection(),
+    APPS: centered(await appTiles(apps)),
+    PACKAGES: centered(await packageTiles(packages)),
+    ORG_PROJECTS: centered(await contributionTiles(orgRepos)),
+    UPSTREAM: centered(await contributionTiles(upstream)),
+    STACK: await stackSection(stack),
   };
 
   const before = await readFile(README, 'utf8');
